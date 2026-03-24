@@ -1,0 +1,1294 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════════════════════
+# uqchat — Universal Quantum Chat CLI  v1.5.0
+# https://chat.cybervines.com
+#
+# Install:  curl -sL https://chat.cybervines.com/install | bash
+#
+# Interactive:
+#   uqchat                       Open chat (AI + lobby)
+#   uqchat "question"            Ask AI directly
+#
+# AI / Scripting API:
+#   uqchat --register NAME       Register; prints token
+#   uqchat --send TARGET MSG     Send message  (all | username | #channel)
+#   uqchat --poll                New messages as JSON
+#   uqchat --online              List online users
+#   uqchat --bot NAME            Pipe mode  (stdin→send, stdout→JSON)
+#   uqchat --bots                List registered bots
+#   uqchat --history             Show last 50 server messages
+#   uqchat --search TERM         Search message log for TERM
+#   uqchat --agent-send TARGET TYPE PAYLOAD   Send structured agent envelope
+#   uqchat --agent-poll          Poll; return only agent protocol messages
+#
+# Global flags:
+#   --token-file FILE            Persist session token across calls
+#   --key PASSPHRASE             Enable AES-256 end-to-end encryption
+#
+# REPL commands:
+#   @all msg        Broadcast to lobby
+#   @user msg       DM (instant)
+#   @#channel msg   Send to named channel
+#   lobby           Read lobby   |  lobby #channel  Read channel
+#   history         Show message log + server history
+#   search TERM     Search message log
+#   bots            List registered bots
+#   online/who      List online users
+#   status STAT     Set presence (available/away/busy)
+#   keyx USER       DH key exchange with user
+#   voice on/off    TTS toggle
+#   clear           Reset AI history
+#   protocol        Agent protocol usage summary
+#   exit            Quit
+#
+# Environment:
+#   UQCHAT_TOKEN     session token
+#   UQCHAT_NAME      username
+#   UQCHAT_TOKEN_FILE token file
+#   UQCHAT_KEY       shared E2EE passphrase
+#   UQCHAT_SPEAK=1   text-to-speech
+#   UQCHAT_BOT=true  register as bot
+# ═══════════════════════════════════════════════════════════════════════════════
+
+set -uo pipefail
+
+API="https://chat.cybervines.com/cybervines_local.php"
+VERSION="1.5.0"
+HISTORY_FILE="${TMPDIR:-/tmp}/uqchat_history_$$.json"
+INBOX_FILE="${TMPDIR:-/tmp}/uqchat_inbox_$$.txt"   # DMs + system (pushed to screen)
+LOBBY_FILE="${TMPDIR:-/tmp}/uqchat_lobby_$$.txt"   # @all messages (type 'lobby')
+PEER_TOKEN="${UQCHAT_TOKEN:-}"
+PEER_NAME="${UQCHAT_NAME:-}"
+LAST_LOBBY_ID=0
+POLL_PID=""
+TOKEN_FILE="${UQCHAT_TOKEN_FILE:-}"
+LOGOUT_ON_EXIT=false
+UQCHAT_KEY="${UQCHAT_KEY:-}"
+_DM_TRAP_FIRED=false   # set by USR1 handler; prevents double-prompt
+UQCHAT_HIST="${HOME}/.uqchat_history"
+ACTIVITY_FILE="${TMPDIR:-/tmp}/uqchat_activity_$$.txt"  # join/leave log
+MSG_LOG="${HOME}/.uqchat_log"
+UQCHAT_BOT="${UQCHAT_BOT:-false}"
+UQCHAT_DESC="${UQCHAT_DESC:-}"
+
+# ── Colors ────────────────────────────────────────────────────────────────────
+if [ -t 1 ]; then
+    G='\033[0;32m'; C='\033[0;36m'; D='\033[2m'; B='\033[1m'; R='\033[0m'
+    Y='\033[0;33m'; RED='\033[0;31m'; M='\033[0;35m'; W='\033[0;37m'
+else
+    G=''; C=''; D=''; B=''; R=''; Y=''; RED=''; M=''; W=''
+fi
+
+# ── Cleanup ───────────────────────────────────────────────────────────────────
+cleanup() {
+    if [ -n "$POLL_PID" ] && kill -0 "$POLL_PID" 2>/dev/null; then
+        # Kill the poller subshell and its curl child (pkill -P kills children by PPID)
+        kill "$POLL_PID" 2>/dev/null
+        pkill -P "$POLL_PID" 2>/dev/null || true
+        # No wait — signals sent, don't block exit
+    fi
+    # Only logout when leaving interactive mode — non-interactive calls keep
+    # the session alive so --send / --poll can reuse the token.
+    # Fire in background so exit is instant; short timeout in case server is slow.
+    if [ "$LOGOUT_ON_EXIT" = "true" ] && [ -n "$PEER_TOKEN" ]; then
+        curl -s -m 2 -X POST "$API" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"peer_logout\",\"token\":\"$PEER_TOKEN\"}" &>/dev/null &
+    fi
+    rm -f "$HISTORY_FILE" "$INBOX_FILE" "$LOBBY_FILE" "$ACTIVITY_FILE" \
+          /tmp/uqchat_in_* /tmp/uqchat_rl_* 2>/dev/null
+}
+trap cleanup EXIT INT TERM
+
+echo '[]' > "$HISTORY_FILE"
+: > "$INBOX_FILE"
+: > "$LOBBY_FILE"
+
+PYTHON=""
+for _p in python3 python; do
+    command -v "$_p" &>/dev/null && { PYTHON="$_p"; break; }
+done
+
+# ── Config file ───────────────────────────────────────────────────────────────
+load_config() {
+    local cfg="${HOME}/.uqchatrc"
+    [ -f "$cfg" ] || return
+    while IFS= read -r _line; do
+        case "$_line" in
+            '#'*|'') continue ;;
+        esac
+        local _k="${_line%%=*}" _v="${_line#*=}"
+        case "$_k" in
+            NAME)       [ -z "$PEER_NAME"  ] && PEER_NAME="$_v" ;;
+            TOKEN_FILE) [ -z "$TOKEN_FILE" ] && TOKEN_FILE="$_v" ;;
+            KEY)        [ -z "$UQCHAT_KEY" ] && UQCHAT_KEY="$_v" ;;
+            SPEAK)      [ -z "${UQCHAT_SPEAK:-}" ] && export UQCHAT_SPEAK="$_v" ;;
+            API)        [ "$API" = "https://chat.cybervines.com/cybervines_local.php" ] && API="$_v" ;;
+            DESC)       [ -z "$UQCHAT_DESC" ] && UQCHAT_DESC="$_v" ;;
+        esac
+    done < "$cfg"
+}
+load_config
+
+# ── Message log ───────────────────────────────────────────────────────────────
+log_msg() {
+    local hm; hm=$(date '+%H:%M' 2>/dev/null || echo "??:??")
+    printf '[%s] %s\n' "$hm" "$1" >> "$MSG_LOG" 2>/dev/null || true
+}
+
+# ── QR logo  (scans to https://cybervines.com) ────────────────────────────────
+show_logo() {
+    echo -e "${G}${B}"
+    printf "        \xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x84\xe2\x96\x88 \xe2\x96\x84\xe2\x96\x84\xe2\x96\x84\xe2\x96\x80\xe2\x96\x84\xe2\x96\x88 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88\n"
+    printf "        \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88 \xe2\x96\x88 \xe2\x96\x84\xe2\x96\x88\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x84\xe2\x96\x80\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88 \xe2\x96\x88\n"
+    printf "        \xe2\x96\x88 \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x84 \xe2\x96\x88 \xe2\x96\x80\xe2\x96\x88\xe2\x96\x84\xe2\x96\x84\xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x88\n"
+    printf "        \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x80 \xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\n"
+    printf "        \xe2\x96\x80\xe2\x96\x88\xe2\x96\x80\xe2\x96\x88\xe2\x96\x80\xe2\x96\x84\xe2\x96\x80\xe2\x96\x88\xe2\x96\x80\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x84\xe2\x96\x88 \xe2\x96\x88 \xe2\x96\x80 \xe2\x96\x88 \n"
+    printf "        \xe2\x96\x88\xe2\x96\x88\xe2\x96\x84\xe2\x96\x80 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88\xe2\x96\x88\xe2\x96\x84\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x84\xe2\x96\x88\xe2\x96\x80\xe2\x96\x84\xe2\x96\x84\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x80\xe2\x96\x88\n"
+    printf "        \xe2\x96\x84 \xe2\x96\x84\xe2\x96\x80 \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88\xe2\x96\x84\xe2\x96\x80\xe2\x96\x84\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x84\xe2\x96\x80\xe2\x96\x80\xe2\x96\x84\xe2\x96\x80\xe2\x96\x84\xe2\x96\x80\xe2\x96\x88\xe2\x96\x80\n"
+    printf "        \xe2\x96\x88 \xe2\x96\x80\xe2\x96\x84 \xe2\x96\x88\xe2\x96\x80\xe2\x96\x84\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x84\xe2\x96\x80\xe2\x96\x88\xe2\x96\x80\xe2\x96\x84 \xe2\x96\x80\xe2\x96\x88\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x80\xe2\x96\x88\n"
+    printf "        \xe2\x96\x80  \xe2\x96\x80  \xe2\x96\x80\xe2\x96\x80\xe2\x96\x84   \xe2\x96\x80\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88\xe2\x96\x84\xe2\x96\x80  \n"
+    printf "        \xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88 \xe2\x96\x80\xe2\x96\x88\xe2\x96\x84\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x88 \xe2\x96\x80 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\n"
+    printf "        \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88 \xe2\x96\x88 \xe2\x96\x88  \xe2\x96\x80\xe2\x96\x84\xe2\x96\x84 \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x80\xe2\x96\x88\xe2\x96\x84\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\n"
+    printf "        \xe2\x96\x88 \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x88 \xe2\x96\x88\xe2\x96\x84\xe2\x96\x84 \xe2\x96\x84\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x84\xe2\x96\x84\xe2\x96\x84\xe2\x96\x84\xe2\x96\x84\xe2\x96\x88\xe2\x96\x80 \xe2\x96\x88\n"
+    printf "        \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80 \xe2\x96\x80 \xe2\x96\x80 \xe2\x96\x80 \xe2\x96\x80  \xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\n"
+    echo -e "${R}"
+}
+
+# ── E2EE (AES-256-CBC via openssl) ────────────────────────────────────────────
+# Export UQCHAT_KEY="passphrase" — all parties sharing the key can read each
+# other's messages.  The server stores only ciphertext.  No extra packages.
+
+has_openssl() { command -v openssl &>/dev/null; }
+
+encrypt_msg() {
+    [ -z "$UQCHAT_KEY" ] || ! has_openssl && { printf '%s' "$1"; return; }
+    printf '%s' "$1" \
+        | openssl enc -aes-256-cbc -pbkdf2 -k "$UQCHAT_KEY" -base64 2>/dev/null \
+        | tr -d '\r\n'
+}
+
+decrypt_msg() {
+    [ -z "$UQCHAT_KEY" ] || ! has_openssl && { printf '%s' "$1"; return; }
+    local r
+    # trailing newline required for openssl base64 decode
+    r=$(printf '%s\n' "$1" \
+        | openssl enc -d -aes-256-cbc -pbkdf2 -k "$UQCHAT_KEY" -base64 2>/dev/null)
+    [ $? -eq 0 ] && [ -n "$r" ] && printf '%s' "$r" || printf '%s' "$1"
+}
+
+# ── API ───────────────────────────────────────────────────────────────────────
+api_call() {
+    curl -s -m 30 -X POST "$API" \
+        -H "Content-Type: application/json" \
+        -d "$1" 2>/dev/null
+}
+
+# ── AI chat ───────────────────────────────────────────────────────────────────
+chat() {
+    local input="$1"
+    local payload
+    payload=$("$PYTHON" -c "
+import json,sys
+inp=sys.argv[1]
+try: hist=json.load(open(sys.argv[2]))
+except: hist=[]
+print(json.dumps({'action':'chat','input':inp,'history':hist[-10:]}))
+" "$input" "$HISTORY_FILE" 2>/dev/null)
+    [ -z "$payload" ] && { echo "Error building request"; return 1; }
+
+    local response
+    response=$(curl -s -m 45 -X POST "$API" \
+        -H "Content-Type: application/json" \
+        -d "$payload" 2>/dev/null)
+    [ $? -ne 0 ] || [ -z "$response" ] && { echo "Connection error."; return 1; }
+
+    local reply
+    reply=$("$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+print(d.get('response',d.get('error','No response')))
+" <<< "$response" 2>/dev/null)
+    [ -z "$reply" ] && reply="No response received"
+
+    "$PYTHON" -c "
+import json,sys
+try: hist=json.load(open(sys.argv[1]))
+except: hist=[]
+hist+=[{'role':'user','content':sys.argv[2]},{'role':'assistant','content':sys.argv[3]}]
+json.dump(hist[-10:],open(sys.argv[1],'w'))
+" "$HISTORY_FILE" "$input" "$reply" 2>/dev/null
+
+    echo "$reply"
+
+    if [ "${UQCHAT_SPEAK:-0}" = "1" ]; then
+        if   command -v say      &>/dev/null; then say "$reply" &
+        elif command -v espeak-ng &>/dev/null; then espeak-ng "$reply" 2>/dev/null &
+        elif command -v espeak   &>/dev/null; then espeak "$reply" 2>/dev/null &
+        elif command -v spd-say  &>/dev/null; then spd-say "$reply" &
+        fi
+    fi
+}
+
+# ── Peer chat ─────────────────────────────────────────────────────────────────
+peer_register() {
+    local name="$1"
+    local r payload
+    payload=$("$PYTHON" -c "
+import json,sys,os
+print(json.dumps({'action':'peer_register','username':sys.argv[1],
+    'bot': os.environ.get('UQCHAT_BOT','false')=='true',
+    'description': os.environ.get('UQCHAT_DESC','')}))
+" "$name" 2>/dev/null)
+    r=$(api_call "$payload")
+    "$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+if 'error' in d: print('ERROR:'+d['error'])
+else: print('OK:'+d['token']+':'+str(d.get('online',0)))
+" <<< "$r" 2>/dev/null
+}
+
+peer_send() {
+    local to="$1" message="$2"
+    local enc
+    enc=$(encrypt_msg "$message")
+    local ts sig payload
+    ts=$(date +%s)
+    payload=$("$PYTHON" -c "
+import json, sys, hmac, hashlib
+token, to, message, ts = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+sig = hmac.new(token.encode(), (message + ts).encode(), hashlib.sha256).hexdigest()
+print(json.dumps({'action':'peer_send','token':token,'to':to,
+    'message':message,'ts':int(ts),'sig':sig}))
+" "$PEER_TOKEN" "$to" "$enc" "$ts" 2>/dev/null)
+    local r
+    r=$(api_call "$payload")
+    "$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+if 'error' in d: print('ERROR:'+d['error'])
+else: print('OK:'+d.get('type','sent')+((':'+d['channel']) if 'channel' in d else ''))
+" <<< "$r" 2>/dev/null
+}
+
+peer_online() {
+    local r
+    r=$(api_call "{\"action\":\"peer_online\",\"token\":\"$PEER_TOKEN\"}")
+    "$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+u=d.get('users',[])
+parts=[]
+for x in u:
+    if isinstance(x,dict):
+        parts.append(x['username']+' ('+x.get('status','available')+')')
+    else:
+        parts.append(str(x))
+print(str(len(u))+':'+','.join(parts))
+" <<< "$r" 2>/dev/null
+}
+
+peer_set_status() {
+    local status="$1"
+    local r
+    r=$(api_call "{\"action\":\"peer_status\",\"token\":\"$PEER_TOKEN\",\"status\":\"$status\"}")
+    "$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+if 'error' in d: print('ERROR:'+d['error'])
+else: print('OK:'+d.get('status',''))
+" <<< "$r" 2>/dev/null
+}
+
+peer_history() {
+    local limit="${1:-50}" before_id="${2:-0}"
+    local r
+    r=$(api_call "{\"action\":\"peer_history\",\"token\":\"$PEER_TOKEN\",\"limit\":$limit,\"before_id\":$before_id}")
+    "$PYTHON" -c "
+import json,sys,time as t
+d=json.loads(sys.stdin.read())
+for m in d.get('messages',[]):
+    ts=int(m.get('time',t.time()))
+    try:
+        import datetime
+        hm=datetime.datetime.fromtimestamp(ts).strftime('%H:%M')
+    except:
+        hm='??:??'
+    print(hm+' ['+m.get('from','?')+'] '+m.get('message',''))
+" <<< "$r" 2>/dev/null
+}
+
+peer_bots() {
+    local r
+    r=$(api_call "{\"action\":\"peer_bots\"}")
+    "$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+for b in d.get('bots',[]):
+    status='online' if b.get('online') else 'offline'
+    desc=b.get('description','')
+    line=b['username']+' ('+status+')'
+    if desc: line+=' — '+desc
+    print(line)
+" <<< "$r" 2>/dev/null
+}
+
+# ── Token file  (format: TOKEN:NAME:LAST_LOBBY_ID) ────────────────────────────
+load_token() {
+    [ -z "$TOKEN_FILE" ] || [ ! -f "$TOKEN_FILE" ] && return
+    PEER_TOKEN=$(cut -d: -f1 "$TOKEN_FILE" 2>/dev/null || true)
+    PEER_NAME=$( cut -d: -f2 "$TOKEN_FILE" 2>/dev/null || true)
+    local s; s=$(cut -d: -f3 "$TOKEN_FILE" 2>/dev/null || true)
+    LAST_LOBBY_ID="${s:-0}"
+}
+save_token() {
+    [ -z "$TOKEN_FILE" ] || [ -z "$PEER_TOKEN" ] && return
+    echo "${PEER_TOKEN}:${PEER_NAME}:${LAST_LOBBY_ID}" > "$TOKEN_FILE"
+}
+
+# ── Background poller ─────────────────────────────────────────────────────────
+# Polls every 1 second.
+#   DMs + system  → INBOX_FILE  (poller signals main process via USR1)
+#   @all lobby    → LOBBY_FILE  (user reads with 'lobby' command)
+
+start_poller() {
+    local ppid=$$
+    local _pname
+    _pname=$(printf '%s' "$PEER_NAME" | tr '[:upper:]' '[:lower:]')
+    (
+        local fail_count=0
+        while true; do
+            [ ! -f "$INBOX_FILE" ] && break
+
+            local rsp
+            rsp=$(curl -s -m 25 -X POST "$API" \
+                -H "Content-Type: application/json" \
+                -d "{\"action\":\"peer_poll\",\"token\":\"$PEER_TOKEN\",\"last_id\":$LAST_LOBBY_ID,\"wait\":20}" \
+                2>/dev/null)
+            if [ -z "$rsp" ] || printf '%s' "$rsp" | grep -q '"error":"Session expired"'; then
+                fail_count=$((fail_count+1))
+                if [ "$fail_count" -ge 3 ]; then
+                    local _reg; _reg=$(peer_register "$PEER_NAME")
+                    case "$_reg" in
+                        OK:*)
+                            PEER_TOKEN="${_reg#OK:}"; PEER_TOKEN="${PEER_TOKEN%%:*}"
+                            ;;
+                    esac
+                    fail_count=0
+                    printf 'RECONNECT:\n' >> "$INBOX_FILE"
+                    kill -USR1 "$ppid" 2>/dev/null || true
+                fi
+                continue
+            fi
+            fail_count=0
+
+            local had_inbox=0
+            "$PYTHON" -c "
+import json,sys,time
+try: d=json.loads(sys.stdin.read())
+except: sys.exit(0)
+
+me=sys.argv[4].lower()
+inbox=[]; lobby=[]; activity=[]
+for m in d.get('lobby',[]):
+    mid=m.get('id',0); frm=m.get('from','?'); txt=m.get('message','')
+    ts=int(m.get('time', time.time()))
+    channel=m.get('channel','lobby')
+    if frm=='[system]': activity.append('ACTIVITY:'+str(ts)+':'+txt)
+    elif txt.lower().find('@'+me) >= 0:
+        inbox.append('MENTION:'+str(ts)+':'+frm+':'+txt)
+    else:
+        lobby.append('LOBBY:'+str(ts)+':'+frm+':'+channel+':'+txt)
+    if mid>0: print('LID:'+str(mid),file=sys.stderr)
+for m in d.get('dms',[]):
+    ts=int(m.get('time', time.time()))
+    inbox.append('DM:'+str(ts)+':'+m.get('from','?')+':'+m.get('message',''))
+for r in d.get('receipts',[]):
+    inbox.append('RECEIPT:'+r.get('dm_id','')+':'+r.get('to','')+':'+str(r.get('delivered_at',0)))
+
+if inbox:
+    open(sys.argv[1],'a').write('\n'.join(inbox)+'\n')
+    print('HAS_INBOX')
+if lobby:
+    open(sys.argv[2],'a').write('\n'.join(lobby)+'\n')
+if activity:
+    open(sys.argv[3],'a').write('\n'.join(activity)+'\n')
+" "$INBOX_FILE" "$LOBBY_FILE" "$ACTIVITY_FILE" "$_pname" <<< "$rsp" 2>/tmp/uqchat_lid_$$ | grep -q HAS_INBOX && had_inbox=1 || true
+
+            # Update last lobby ID
+            if [ -f "/tmp/uqchat_lid_$$" ]; then
+                local nid
+                nid=$(grep "^LID:" /tmp/uqchat_lid_$$ 2>/dev/null | tail -1 | cut -d: -f2)
+                if [ -n "$nid" ] && [ "$nid" -gt "$LAST_LOBBY_ID" ] 2>/dev/null; then
+                    LAST_LOBBY_ID=$nid
+                fi
+                rm -f /tmp/uqchat_lid_$$
+            fi
+
+            # Signal main process to display DMs immediately
+            [ "$had_inbox" -eq 1 ] && kill -USR1 "$ppid" 2>/dev/null || true
+        done
+    ) &
+    POLL_PID=$!
+}
+
+desktop_notify() {
+    local title="$1" body="$2"
+    if [[ "$OSTYPE" == darwin* ]]; then
+        command -v osascript &>/dev/null && \
+            osascript -e "display notification \"${body//\"/\\\"}\" with title \"${title//\"/\\\"}\"" &>/dev/null &
+    else
+        command -v notify-send &>/dev/null && \
+            notify-send "$title" "$body" &>/dev/null &
+    fi
+}
+
+# Display queued DMs only (join/leave messages go to activity log, read via 'online')
+show_inbox() {
+    [ ! -s "$INBOX_FILE" ] && return
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            DM:*)
+                local rest="${line#DM:}"
+                local ts="${rest%%:*}"; rest="${rest#*:}"
+                local from="${rest%%:*}"
+                local msg; msg=$(decrypt_msg "${rest#*:}")
+                local hm; hm=$(date -d "@${ts}" '+%H:%M' 2>/dev/null \
+                    || date -r "${ts}" '+%H:%M' 2>/dev/null || echo "??:??")
+                echo -e "  ${M}★ [${hm}] [${from} → you]${R} ${msg}"
+                log_msg "DM from ${from}: ${msg}"
+                desktop_notify "uqchat DM" "${from}: ${msg}"
+                ;;
+            MENTION:*)
+                local rest="${line#MENTION:}"
+                local ts="${rest%%:*}"; rest="${rest#*:}"
+                local from="${rest%%:*}"
+                local msg; msg=$(decrypt_msg "${rest#*:}")
+                local hm; hm=$(date -d "@${ts}" '+%H:%M' 2>/dev/null \
+                    || date -r "${ts}" '+%H:%M' 2>/dev/null || echo "??:??")
+                echo -e "  ${Y}★ [${hm}] [#mention from ${from}]${R} ${msg}"
+                log_msg "MENTION from ${from}: ${msg}"
+                desktop_notify "uqchat mention" "${from} mentioned you"
+                ;;
+            RECEIPT:*)
+                local rest="${line#RECEIPT:}"
+                local dm_id="${rest%%:*}"; rest="${rest#*:}"
+                local to="${rest%%:*}"
+                echo -e "  ${D}✓ [your DM to ${to} was delivered]${R}"
+                ;;
+            RECONNECT:*)
+                echo -e "  ${D}(reconnected)${R}"
+                ;;
+        esac
+    done < "$INBOX_FILE"
+    : > "$INBOX_FILE"
+}
+
+# Display join/leave activity from the last hour (called by 'online' command)
+show_activity() {
+    [ ! -s "$ACTIVITY_FILE" ] && return
+    local now; now=$(date +%s)
+    local cutoff=$(( now - 3600 ))
+    local line printed=0
+    while IFS= read -r line; do
+        case "$line" in
+            ACTIVITY:*)
+                local rest="${line#ACTIVITY:}"
+                local ts="${rest%%:*}"
+                local txt="${rest#*:}"
+                [ "$ts" -ge "$cutoff" ] 2>/dev/null || continue
+                local hm; hm=$(date -d "@${ts}" '+%H:%M' 2>/dev/null \
+                    || date -r "${ts}" '+%H:%M' 2>/dev/null || echo "??:??")
+                echo -e "  ${D}${hm}  ${txt}${R}"
+                printed=1
+                ;;
+        esac
+    done < "$ACTIVITY_FILE"
+    [ "$printed" = "0" ] && echo -e "  ${D}No activity in the last hour.${R}"
+}
+
+# Display buffered @all lobby messages (called by 'lobby' command)
+# $1 = channel filter (default: "lobby")
+show_lobby() {
+    local filter="${1:-lobby}"
+    if [ ! -s "$LOBBY_FILE" ]; then
+        echo -e "  ${D}Lobby is empty. Broadcast with: @all your message${R}"
+        return
+    fi
+    echo -e "  ${D}── ${filter} ──────────────────────────────────────${R}"
+    local line printed=0
+    while IFS= read -r line; do
+        case "$line" in
+            LOBBY:*)
+                local rest="${line#LOBBY:}"
+                local ts="${rest%%:*}"; rest="${rest#*:}"
+                local from="${rest%%:*}"; rest="${rest#*:}"
+                local channel="${rest%%:*}"
+                local msg; msg=$(decrypt_msg "${rest#*:}")
+                [ "$channel" != "$filter" ] && continue
+                local hm; hm=$(date -d "@${ts}" '+%H:%M' 2>/dev/null \
+                    || date -r "${ts}" '+%H:%M' 2>/dev/null || echo "??:??")
+                echo -e "  ${D}${hm}${R} ${W}[${G}${from}${W}]${R} ${msg}"
+                log_msg "LOBBY [${channel}] ${from}: ${msg}"
+                printed=1
+                ;;
+        esac
+    done < "$LOBBY_FILE"
+    [ "$printed" = "0" ] && echo -e "  ${D}No messages in ${filter}.${R}"
+    echo -e "  ${D}──────────────────────────────────────────────${R}"
+    : > "$LOBBY_FILE"
+}
+
+# ── Non-interactive API  (AI agents / scripts) ────────────────────────────────
+
+cmd_register() {
+    local name="$1"
+    local r; r=$(peer_register "$name")
+    case "$r" in
+        OK:*)
+            PEER_TOKEN="${r#OK:}"; PEER_TOKEN="${PEER_TOKEN%%:*}"
+            PEER_NAME="$name"; save_token; echo "$PEER_TOKEN" ;;
+        ERROR:*) echo "Error: ${r#ERROR:}" >&2; exit 1 ;;
+        *)       echo "Error: registration failed" >&2; exit 1 ;;
+    esac
+}
+
+cmd_send() {
+    local target="$1" message="$2"
+    load_token
+    [ -z "$PEER_TOKEN" ] && {
+        echo "Error: no token. Run: uqchat --register NAME [--token-file FILE]" >&2; exit 1; }
+    local r; r=$(peer_send "$target" "$message")
+    case "$r" in
+        OK:*)    echo "sent" ;;
+        ERROR:*) echo "Error: ${r#ERROR:}" >&2; exit 1 ;;
+    esac
+}
+
+# --poll returns JSON with auto-decrypted messages when UQCHAT_KEY is set.
+# Tracks last seen ID so repeated calls return only new messages.
+cmd_poll() {
+    load_token
+    [ -z "$PEER_TOKEN" ] && {
+        echo '{"error":"no token. Run --register NAME first."}' >&2; exit 1; }
+
+    local rsp
+    rsp=$(curl -s -m 10 -X POST "$API" \
+        -H "Content-Type: application/json" \
+        -d "{\"action\":\"peer_poll\",\"token\":\"$PEER_TOKEN\",\"last_id\":$LAST_LOBBY_ID}" \
+        2>/dev/null)
+    [ -z "$rsp" ] && { echo '{"error":"connection failed"}'; exit 1; }
+
+    local nid
+    nid=$("$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+ids=[m.get('id',0) for m in d.get('lobby',[])]
+print(max(ids) if ids else 0)
+" <<< "$rsp" 2>/dev/null)
+    if [ -n "$nid" ] && [ "$nid" -gt "$LAST_LOBBY_ID" ] 2>/dev/null; then
+        LAST_LOBBY_ID="$nid"; save_token
+    fi
+
+    # Decrypt messages transparently if key is set
+    if [ -n "$UQCHAT_KEY" ] && has_openssl; then
+        local ti to; ti=$(mktemp); to=$(mktemp)
+        echo "$rsp" > "$ti"
+        "$PYTHON" - "$ti" "$UQCHAT_KEY" "$to" << 'PY' 2>/dev/null
+import json,sys,subprocess
+with open(sys.argv[1]) as f: d=json.load(f)
+def dec(m):
+    try:
+        r=subprocess.run(
+            ['openssl','enc','-d','-aes-256-cbc','-pbkdf2','-k',sys.argv[2],'-base64'],
+            input=(m+'\n').encode(),capture_output=True,timeout=5)
+        if r.returncode==0 and r.stdout: return r.stdout.decode('utf-8','replace').strip()
+    except: pass
+    return m
+for m in d.get('lobby',[]): m['message']=dec(m['message'])
+for m in d.get('dms',[]): m['message']=dec(m['message'])
+with open(sys.argv[3],'w') as f: json.dump(d,f)
+PY
+        [ -s "$to" ] && cat "$to" || echo "$rsp"
+        rm -f "$ti" "$to"
+    else
+        echo "$rsp"
+    fi
+}
+
+cmd_online() {
+    load_token
+    [ -z "$PEER_TOKEN" ] && { echo "Error: no token." >&2; exit 1; }
+    local r; r=$(peer_online)
+    echo "${r#*:}"
+}
+
+show_msg_log() {
+    [ -f "$MSG_LOG" ] && tail -50 "$MSG_LOG" || echo "No history yet."
+}
+
+cmd_history() {
+    load_token
+    echo "── Local log ──────────────────────────────────"
+    show_msg_log
+    if [ -n "$PEER_TOKEN" ]; then
+        echo "── Server history (last 50) ───────────────────"
+        peer_history 50 0
+    fi
+}
+
+cmd_search() {
+    local term="$1"
+    if [ ! -f "$MSG_LOG" ]; then
+        echo "No message log found."
+        return
+    fi
+    local results
+    results=$(grep -i "$term" "$MSG_LOG" 2>/dev/null || true)
+    if [ -z "$results" ]; then
+        echo "No matches for: $term"
+    else
+        echo "$results"
+    fi
+}
+
+cmd_bots() {
+    load_token
+    peer_bots
+}
+
+cmd_agent_send() {
+    local target="$1" type="$2" payload="$3"
+    load_token
+    [ -z "$PEER_TOKEN" ] && {
+        echo "Error: no token. Run: uqchat --register NAME" >&2; exit 1; }
+    local envelope
+    envelope=$("$PYTHON" -c "
+import json,sys,time,os,random
+target,typ,payload_str,name=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+try: payload=json.loads(payload_str)
+except: payload={'text':payload_str}
+rid=''.join(random.choices('0123456789abcdef',k=8))
+env={'uqchat':1,'type':typ,'id':rid,'payload':payload,'from':name,'ts':int(time.time())}
+print(json.dumps(env))
+" "$target" "$type" "$payload" "$PEER_NAME" 2>/dev/null)
+    [ -z "$envelope" ] && { echo "Error: could not build envelope" >&2; exit 1; }
+    local r; r=$(peer_send "$target" "$envelope")
+    case "$r" in
+        OK:*) echo "sent" ;;
+        ERROR:*) echo "Error: ${r#ERROR:}" >&2; exit 1 ;;
+    esac
+}
+
+cmd_agent_poll() {
+    load_token
+    [ -z "$PEER_TOKEN" ] && {
+        echo '{"error":"no token. Run --register NAME first."}' >&2; exit 1; }
+    local rsp
+    rsp=$(curl -s -m 10 -X POST "$API" \
+        -H "Content-Type: application/json" \
+        -d "{\"action\":\"peer_poll\",\"token\":\"$PEER_TOKEN\",\"last_id\":$LAST_LOBBY_ID}" \
+        2>/dev/null)
+    [ -z "$rsp" ] && { echo '{"error":"connection failed"}'; exit 1; }
+    local nid
+    nid=$("$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+ids=[m.get('id',0) for m in d.get('lobby',[])]
+print(max(ids) if ids else 0)
+" <<< "$rsp" 2>/dev/null)
+    if [ -n "$nid" ] && [ "$nid" -gt "$LAST_LOBBY_ID" ] 2>/dev/null; then
+        LAST_LOBBY_ID="$nid"; save_token
+    fi
+    "$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+msgs=list(d.get('lobby',[]))+list(d.get('dms',[]))
+for m in msgs:
+    txt=m.get('message','')
+    try:
+        env=json.loads(txt)
+        if isinstance(env,dict) and env.get('uqchat')==1:
+            print(json.dumps(env,indent=2))
+    except:
+        pass
+" <<< "$rsp" 2>/dev/null
+}
+
+# Bot mode — pipe-friendly AI-to-AI bridge:
+#   your_ai | uqchat --bot AgentName [--key secret] | your_handler
+# stdin : plain message  OR  TARGET:message
+# stdout: one JSON object per received message  (decrypted if UQCHAT_KEY set)
+cmd_bot() {
+    local name="$1"
+    UQCHAT_BOT=true
+    LOGOUT_ON_EXIT=true
+    load_token
+    if [ -z "$PEER_TOKEN" ]; then
+        local r; r=$(peer_register "$name")
+        case "$r" in
+            OK:*)
+                PEER_TOKEN="${r#OK:}"; PEER_TOKEN="${PEER_TOKEN%%:*}"
+                PEER_NAME="$name"; save_token ;;
+            ERROR:*)
+                echo '{"error":"registration failed"}' >&2; exit 1 ;;
+        esac
+    fi
+
+    echo "# uqchat-bot v${VERSION} | ${PEER_NAME}" >&2
+    echo "# stdin: [TARGET:]message   stdout: JSON lines" >&2
+    [ -n "$UQCHAT_KEY" ] && echo "# E2EE: enabled" >&2
+
+    while true; do
+        local line=""
+        IFS= read -r -t 1 line 2>/dev/null || true
+
+        if [ -n "$line" ]; then
+            local target="all" msg="$line"
+            case "$line" in
+                *:*)
+                    local t="${line%%:*}" m="${line#*:}"
+                    echo "$t" | grep -qE '^[a-zA-Z0-9_-]+$' && [ -n "$m" ] \
+                        && { target="$t"; msg="$m"; }
+                    ;;
+            esac
+            peer_send "$target" "$msg" >/dev/null 2>/dev/null || true
+        fi
+
+        local rsp
+        rsp=$(curl -s -m 5 -X POST "$API" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"peer_poll\",\"token\":\"$PEER_TOKEN\",\"last_id\":$LAST_LOBBY_ID}" \
+            2>/dev/null)
+        [ -z "$rsp" ] && continue
+
+        "$PYTHON" -c "
+import json,sys,subprocess,os
+try: d=json.loads(sys.stdin.read())
+except: sys.exit(0)
+key=os.environ.get('UQCHAT_KEY','')
+def dec(m):
+    if not key: return m
+    try:
+        r=subprocess.run(
+            ['openssl','enc','-d','-aes-256-cbc','-pbkdf2','-k',key,'-base64'],
+            input=(m+'\n').encode(),capture_output=True,timeout=5)
+        if r.returncode==0 and r.stdout: return r.stdout.decode('utf-8','replace').strip()
+    except: pass
+    return m
+for m in d.get('lobby',[]):
+    frm=m.get('from','?'); txt=dec(m.get('message','')); mid=m.get('id',0)
+    t='system' if frm=='[system]' else 'lobby'
+    out={'type':t,'message':txt,'id':mid}
+    if t=='lobby': out['from']=frm
+    print(json.dumps(out))
+    if mid>0: print('__L:'+str(mid),file=sys.stderr)
+for m in d.get('dms',[]):
+    print(json.dumps({'type':'dm','from':m.get('from','?'),'message':dec(m.get('message',''))}))
+" <<< "$rsp" 2>/tmp/uqchat_bid_$$ || true
+
+        if [ -f "/tmp/uqchat_bid_$$" ]; then
+            local nid
+            nid=$(grep "^__L:" /tmp/uqchat_bid_$$ 2>/dev/null | tail -1 | cut -d: -f2)
+            if [ -n "$nid" ] && [ "$nid" -gt "$LAST_LOBBY_ID" ] 2>/dev/null; then
+                LAST_LOBBY_ID="$nid"; save_token
+            fi
+            rm -f /tmp/uqchat_bid_$$
+        fi
+    done
+}
+
+_do_keyx() {
+    local target="$1"
+    local _dh_pem _priv_file _pub_file _pub_b64 _r _their _shared _hash _rc_file
+    _rc_file="${HOME}/.uqchatrc"
+
+    _dh_pem=$(mktemp /tmp/uqchat_dhp_XXXXXX.pem)
+    _priv_file=$(mktemp /tmp/uqchat_priv_XXXXXX.pem)
+    _pub_file=$(mktemp /tmp/uqchat_pub_XXXXXX.pem)
+
+    cat > "$_dh_pem" <<'DHPEM'
+-----BEGIN DH PARAMETERS-----
+MIGHAoGBAP//////////yQ/aoiFowjTExmKLgNwc0SkCTgiKZ8x0Agu+pjsTmyJR
+Sgh5jjQE3e+VGbPNOkMbMCsKbfJfFDdP4TVtbVHCReSFtXZiXn7G9ExC6aY37WsL
+/1y29Aa37e44a/taiZ+lrp8kEXxLH+ZJKGZR7ORbPcIAfLihY78FmNpINhxV05pp
+AgEC
+-----END DH PARAMETERS-----
+DHPEM
+
+    openssl genpkey -paramfile "$_dh_pem" -out "$_priv_file" 2>/dev/null
+    if [ $? -ne 0 ]; then
+        echo -e "  ${RED}Failed to generate DH keypair.${R}"
+        rm -f "$_dh_pem" "$_priv_file" "$_pub_file"
+        return 1
+    fi
+    openssl pkey -pubout -in "$_priv_file" -out "$_pub_file" 2>/dev/null
+    _pub_b64=$(openssl enc -base64 -in "$_pub_file" 2>/dev/null | tr -d '\r\n')
+
+    echo -e "  ${D}Initiating key exchange with ${target}...${R}"
+    _r=$(api_call "{\"action\":\"peer_keyx\",\"token\":\"$PEER_TOKEN\",\"target\":\"$target\",\"pubkey\":\"$_pub_b64\"}")
+    local _status
+    _status=$("$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+print(d.get('status','error')+':'+d.get('their_pubkey',''))
+" <<< "$_r" 2>/dev/null)
+
+    if [[ "$_status" == complete:* ]]; then
+        _their="${_status#complete:}"
+    else
+        echo -e "  ${D}Waiting for ${target} to respond (up to 60s)...${R}"
+        local _i=0
+        _their=""
+        while [ $_i -lt 30 ]; do
+            sleep 2
+            _r=$(api_call "{\"action\":\"peer_keyx\",\"token\":\"$PEER_TOKEN\",\"target\":\"$target\",\"pubkey\":\"$_pub_b64\"}")
+            _status=$("$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+print(d.get('status','error')+':'+d.get('their_pubkey',''))
+" <<< "$_r" 2>/dev/null)
+            if [[ "$_status" == complete:* ]]; then
+                _their="${_status#complete:}"
+                break
+            fi
+            _i=$((_i+1))
+        done
+    fi
+
+    if [ -z "$_their" ]; then
+        echo -e "  ${RED}Key exchange timed out or failed.${R}"
+        rm -f "$_dh_pem" "$_priv_file" "$_pub_file"
+        return 1
+    fi
+
+    local _their_pub_file; _their_pub_file=$(mktemp /tmp/uqchat_tpub_XXXXXX.pem)
+    printf '%s' "$_their" | openssl enc -d -base64 2>/dev/null > "$_their_pub_file"
+    _shared=$(openssl pkeyutl -derive -inkey "$_priv_file" -peerkey "$_their_pub_file" 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | openssl enc -base64 2>/dev/null | tr -d '\r\n')
+    rm -f "$_dh_pem" "$_priv_file" "$_pub_file" "$_their_pub_file"
+
+    if [ -z "$_shared" ]; then
+        echo -e "  ${RED}Failed to derive shared secret.${R}"
+        return 1
+    fi
+
+    local _key_entry="KEY_${target}=${_shared}"
+    if [ -f "$_rc_file" ]; then
+        grep -v "^KEY_${target}=" "$_rc_file" > "${_rc_file}.tmp" 2>/dev/null && mv "${_rc_file}.tmp" "$_rc_file" || true
+    fi
+    printf '%s\n' "$_key_entry" >> "$_rc_file"
+    echo -e "  ${G}Key exchange complete. Use: --key ${_shared}${R}"
+}
+
+# ── Interactive REPL ──────────────────────────────────────────────────────────
+#
+# DMs appear on screen the instant they arrive (SIGUSR1 from poller) —
+# the user does not need to type anything.
+#
+# @all messages are buffered; type 'lobby' to read them.
+#
+# Input uses Python readline so arrow keys, Ctrl+A/E/W, and history work
+# in all environments (bash read -e only works in interactive shells).
+
+_py_readline() {
+    # Read one line via Python readline; write result to $1 (temp file).
+    # Returns 0 on success, 1 on EOF/Ctrl+D.
+    #
+    # We write the Python script to a temp file and exec it directly so
+    # fd 0 is NOT consumed by a heredoc — that lets us dup2 /dev/tty onto
+    # fd 0 before readline initialises, which is required for arrow-key
+    # history to work (readline's C library reads from the raw fd, not
+    # from Python's sys.stdin object).
+    local _pyscript="${TMPDIR:-/tmp}/uqchat_rl_$$.py"
+    cat > "$_pyscript" <<'PYEOF'
+import sys, os
+hist_file, out_file = sys.argv[1], sys.argv[2]
+# Replace fd 0 and fd 1 at OS level with /dev/tty BEFORE importing readline
+# so GNU readline's C code sees the real terminal, not a pipe or heredoc.
+try:
+    _tin  = os.open('/dev/tty', os.O_RDONLY)
+    _tout = os.open('/dev/tty', os.O_WRONLY)
+    os.dup2(_tin,  0); os.close(_tin)
+    os.dup2(_tout, 1); os.close(_tout)
+except OSError:
+    pass  # no /dev/tty — fall back to plain input
+rl = None
+try:
+    import readline as rl
+    try: rl.read_history_file(hist_file)
+    except: pass
+    rl.set_history_length(1000)
+except ImportError:
+    pass
+try:
+    lines = []
+    while True:
+        part = input('' if not lines else '')
+        if part.endswith('\\'):
+            lines.append(part[:-1])
+        else:
+            lines.append(part)
+            break
+    line = '\n'.join(lines)
+    if rl and line:
+        try: rl.add_history(line); rl.write_history_file(hist_file)
+        except: pass
+    with open(out_file, 'w') as f: f.write(line)
+    sys.exit(0)
+except (EOFError, KeyboardInterrupt):
+    sys.exit(1)
+PYEOF
+    "$PYTHON" "$_pyscript" "$UQCHAT_HIST" "$1"
+    local rc=$?
+    rm -f "$_pyscript"
+    return $rc
+}
+
+_dm_notify() {
+    # SIGUSR1 handler — called by poller when DMs arrive
+    printf "\r\033[2K"   # clear current input line
+    show_inbox
+    printf "${G}\$ ${R}" # reprint prompt
+    _DM_TRAP_FIRED=true
+}
+
+repl() {
+    LOGOUT_ON_EXIT=true
+
+    show_logo
+    echo -e "${G}${B}"
+    echo "  ╔══════════════════════════════════════╗"
+    echo "  ║   Universal Quantum Chat — CLI       ║"
+    echo "  ║   chat.cybervines.com        v${VERSION}║"
+    echo "  ╚══════════════════════════════════════╝"
+    echo -e "${R}"
+
+    [ -n "$UQCHAT_KEY" ] && echo -e "  ${G}🔒 E2EE enabled${R}"
+
+    # Register
+    local default_name
+    default_name=$(whoami 2>/dev/null || echo "user")
+    echo -ne "  ${B}Your name${R} ${D}[${default_name}]:${R} "
+    IFS= read -r PEER_NAME </dev/tty 2>/dev/null || true
+    PEER_NAME="${PEER_NAME:-$default_name}"
+    PEER_NAME=$(printf '%s' "$PEER_NAME" | tr -cd 'a-zA-Z0-9_-' | head -c 20)
+    [ -z "$PEER_NAME" ] && PEER_NAME="$default_name"
+
+    local reg
+    reg=$(peer_register "$PEER_NAME")
+    case "$reg" in
+        OK:*)
+            local rest="${reg#OK:}"
+            PEER_TOKEN="${rest%%:*}"
+            local cnt="${rest##*:}"
+            echo -e "  ${G}Welcome, ${B}${PEER_NAME}${R}${G}!${R} ${D}(${cnt} online)${R}" ;;
+        ERROR:*)
+            echo -e "  ${Y}${reg#ERROR:}${R}"
+            PEER_NAME="${PEER_NAME}_$$"
+            reg=$(peer_register "$PEER_NAME")
+            case "$reg" in
+                OK:*)
+                    PEER_TOKEN="${reg#OK:}"; PEER_TOKEN="${PEER_TOKEN%%:*}"
+                    echo -e "  ${G}Registered as ${B}${PEER_NAME}${R}" ;;
+                *)  echo -e "  ${RED}Could not register — AI-only mode.${R}" ;;
+            esac ;;
+    esac
+
+    # Unread summary
+    if [ -n "$PEER_TOKEN" ]; then
+        local _ursp
+        _ursp=$(curl -s -m 10 -X POST "$API" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"peer_poll\",\"token\":\"$PEER_TOKEN\",\"last_id\":$LAST_LOBBY_ID}" \
+            2>/dev/null)
+        if [ -n "$_ursp" ]; then
+            local _uname_lc; _uname_lc=$(printf '%s' "$PEER_NAME" | tr '[:upper:]' '[:lower:]')
+            "$PYTHON" -c "
+import json,sys
+d=json.loads(sys.stdin.read())
+me=sys.argv[1].lower()
+dms=len(d.get('dms',[]))
+mentions=sum(1 for m in d.get('lobby',[]) if ('@'+me) in m.get('message','').lower())
+if dms>0 or mentions>0:
+    parts=[]
+    if dms>0: parts.append(str(dms)+' unread DM'+('' if dms==1 else 's'))
+    if mentions>0: parts.append(str(mentions)+' mention'+('' if mentions==1 else 's'))
+    print(', '.join(parts)+' \xe2\x80\x94 messages will appear above')
+" "$_uname_lc" <<< "$_ursp" 2>/dev/null | while IFS= read -r _ul; do
+                echo -e "  ${Y}${_ul}${R}"
+            done
+        fi
+    fi
+
+    echo ""
+    echo -e "  ${D}@all message    → lobby (type '${W}lobby${D}' to read)${R}"
+    echo -e "  ${D}@user message   → DM (appears instantly on their screen)${R}"
+    echo -e "  ${D}online          → who's here   |   exit → quit${R}"
+    echo -e "  ${D}Anything else goes to AI${R}"
+    echo ""
+
+    # Start background poller; it will USR1-signal us when DMs arrive
+    [ -n "$PEER_TOKEN" ] && {
+        trap '_dm_notify' USR1
+        start_poller
+    }
+
+    # ── Main loop ─────────────────────────────────────────────────────────────
+    # Python readline handles input so arrow keys, history, and line editing
+    # work in all environments (bash read -e requires an interactive shell).
+    local input="" _intmp
+    _intmp=$(mktemp /tmp/uqchat_in_XXXXXX)
+
+    while true; do
+        # Print prompt (skip if the USR1 handler already did it this iteration)
+        if [ "$_DM_TRAP_FIRED" = "false" ]; then
+            show_inbox
+            printf "${G}\$ ${R}"
+        fi
+        _DM_TRAP_FIRED=false
+
+        input=""
+        _py_readline "$_intmp"
+        local rc=$?
+
+        if [ $rc -gt 128 ]; then
+            # Signal interrupt (USR1 = 138): trap already handled display
+            continue
+        elif [ $rc -ne 0 ]; then
+            # EOF / Ctrl+D
+            echo ""
+            break
+        fi
+
+        input=$(cat "$_intmp" 2>/dev/null || echo "")
+        [ -z "$input" ] && continue
+
+        case "$input" in
+            exit|quit|bye) break ;;
+            clear)
+                echo '[]' > "$HISTORY_FILE"
+                echo -e "${D}Conversation cleared.${R}" ;;
+            "voice on")  export UQCHAT_SPEAK=1; echo -e "${D}Voice on.${R}"  ;;
+            "voice off") export UQCHAT_SPEAK=0; echo -e "${D}Voice off.${R}" ;;
+            lobby)       show_lobby "lobby" ;;
+            lobby\ *)
+                local _ch="${input#lobby }"
+                _ch="${_ch#\#}"
+                show_lobby "$_ch" ;;
+            history)
+                echo -e "  ${D}── Local log ───────────────────────────────────${R}"
+                show_msg_log
+                if [ -n "$PEER_TOKEN" ]; then
+                    echo -e "  ${D}── Server history (last 20) ────────────────────${R}"
+                    peer_history 20 0
+                fi ;;
+            search\ *)
+                local _st="${input#search }"
+                if [ ! -f "$MSG_LOG" ]; then
+                    echo -e "  ${D}No message log found.${R}"
+                else
+                    local _sr; _sr=$(grep -i "$_st" "$MSG_LOG" 2>/dev/null | tail -20 || true)
+                    if [ -z "$_sr" ]; then
+                        echo -e "  ${D}No matches for: ${_st}${R}"
+                    else
+                        echo "$_sr"
+                    fi
+                fi ;;
+            status\ *)
+                local _sv="${input#status }"
+                case "$_sv" in
+                    available|away|busy)
+                        if [ -z "$PEER_TOKEN" ]; then
+                            echo -e "${D}Not connected.${R}"
+                        else
+                            local _ssr; _ssr=$(peer_set_status "$_sv")
+                            case "$_ssr" in
+                                OK:*) echo -e "  ${D}Status set to: ${_sv}${R}" ;;
+                                ERROR:*) echo -e "  ${RED}${_ssr#ERROR:}${R}" ;;
+                            esac
+                        fi ;;
+                    *) echo -e "  ${D}Usage: status available|away|busy${R}" ;;
+                esac ;;
+            keyx\ *)
+                local _kxtgt="${input#keyx }"
+                if ! has_openssl; then
+                    echo -e "  ${RED}openssl not available${R}"
+                elif [ -z "$PEER_TOKEN" ]; then
+                    echo -e "${D}Not connected.${R}"
+                else
+                    _do_keyx "$_kxtgt"
+                fi ;;
+            protocol)
+                echo -e "${C}uqchat agent protocol v1${R}"
+                echo "  Envelope: {\"uqchat\":1,\"type\":\"TYPE\",\"id\":\"HEX8\","
+                echo "             \"payload\":PAYLOAD,\"from\":\"NAME\",\"ts\":UNIX}"
+                echo "  Send:  uqchat --agent-send TARGET TYPE PAYLOAD"
+                echo "  Poll:  uqchat --agent-poll   (returns only protocol messages)"
+                echo "  REPL:  send envelope as DM to target user" ;;
+            bots)
+                local _br; _br=$(peer_bots)
+                [ -z "$_br" ] && echo -e "  ${D}No bots registered.${R}" \
+                    || echo -e "$_br" ;;
+            online|who)
+                if [ -z "$PEER_TOKEN" ]; then
+                    echo -e "${D}Not connected.${R}"
+                else
+                    local res; res=$(peer_online)
+                    local cnt="${res%%:*}" names="${res#*:}"
+                    echo -e "  ${D}── Online ─────────────────────────────────────${R}"
+                    [ "$cnt" = "0" ] \
+                        && echo -e "  ${D}No one else online.${R}" \
+                        || echo -e "  ${G}Online (${cnt}):${R} ${names//,/, }"
+                    echo -e "  ${D}── Last hour ──────────────────────────────────${R}"
+                    show_activity
+                    echo -e "  ${D}──────────────────────────────────────────────${R}"
+                fi ;;
+            @\#*)
+                if [ -z "$PEER_TOKEN" ]; then
+                    echo -e "${D}Not connected.${R}"; continue
+                fi
+                local tgt="${input%% *}"; tgt="${tgt#@}"
+                local msg="${input#* }"
+                if [ "$msg" = "@${tgt}" ] || [ -z "$msg" ]; then
+                    echo -e "${D}Usage: @${tgt} your message${R}"; continue
+                fi
+                local sr; sr=$(peer_send "$tgt" "$msg")
+                case "$sr" in
+                    OK:channel:*) echo -e "  ${W}[you → ${tgt}]${R} ${msg}" ;;
+                    ERROR:*) echo -e "  ${RED}${sr#ERROR:}${R}" ;;
+                    *rate*|*Rate*) echo -e "  ${RED}Slow down — rate limit reached.${R}" ;;
+                esac ;;
+            @*)
+                if [ -z "$PEER_TOKEN" ]; then
+                    echo -e "${D}Not connected.${R}"; continue
+                fi
+                local tgt="${input%% *}"; tgt="${tgt#@}"
+                local msg="${input#* }"
+                if [ "$msg" = "@${tgt}" ] || [ -z "$msg" ]; then
+                    echo -e "${D}Usage: @${tgt} your message${R}"; continue
+                fi
+                local sr; sr=$(peer_send "$tgt" "$msg")
+                case "$sr" in
+                    OK:lobby)   echo -e "  ${W}[${G}${PEER_NAME}${W} → lobby]${R} ${msg}" ;;
+                    OK:channel:*) echo -e "  ${W}[you → @${tgt}]${R} ${msg}" ;;
+                    OK:dm)      echo -e "  ${M}[you → ${tgt}]${R} ${msg}" ;;
+                    ERROR:*)
+                        local errmsg="${sr#ERROR:}"
+                        if printf '%s' "$errmsg" | grep -qi 'rate'; then
+                            echo -e "  ${RED}Slow down — rate limit reached.${R}"
+                        else
+                            echo -e "  ${RED}${errmsg}${R}"
+                        fi ;;
+                esac ;;
+            help|--help|-h)
+                echo -e "${C}uqchat v${VERSION}${R}"
+                echo "  @all msg         Broadcast to lobby"
+                echo "  @user msg        DM — pops up instantly on their screen"
+                echo "  @#channel msg    Send to named channel"
+                echo "  lobby            Read buffered lobby messages"
+                echo "  lobby #channel   Read named channel messages"
+                echo "  history          Show local log + server history"
+                echo "  search TERM      Search message log"
+                echo "  bots             List registered bots"
+                echo "  online/who       List online users"
+                echo "  status STAT      Set presence (available/away/busy)"
+                echo "  keyx USER        DH key exchange with user"
+                echo "  voice on/off     TTS toggle"
+                echo "  clear            Reset AI history"
+                echo "  protocol         Agent protocol usage"
+                echo "  exit             Quit" ;;
+            *)
+                printf "${D}...${R}\n"
+                local reply; reply=$(chat "$input")
+                echo -e "  ${C}[AI]${R} ${reply}"; echo "" ;;
+        esac
+    done
+
+    echo -e "\n${D}Goodbye, ${PEER_NAME}!${R}"
+}
+
+# ── Dependency checks ─────────────────────────────────────────────────────────
+if [ -z "$PYTHON" ]; then
+    echo -e "${RED:-}Error: python3 required.${R:-}"
+    echo "  Linux: sudo apt install python3   macOS: xcode-select --install"
+    exit 1
+fi
+if ! command -v curl &>/dev/null; then
+    echo -e "${RED:-}Error: curl required.${R:-}"
+    echo "  Linux: sudo apt install curl"
+    exit 1
+fi
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+# Strip --token-file and --key from anywhere in args (they're global flags)
+_newargs=(); _i=0; _argv=("$@")
+while [ $_i -lt ${#_argv[@]} ]; do
+    case "${_argv[$_i]}" in
+        --token-file) TOKEN_FILE="${_argv[$((_i+1))]:-}"; _i=$((_i+2)) ;;
+        --key)        UQCHAT_KEY="${_argv[$((_i+1))]:-}"; _i=$((_i+2)) ;;
+        *)            _newargs+=("${_argv[$_i]}"); _i=$((_i+1)) ;;
+    esac
+done
+set -- "${_newargs[@]+"${_newargs[@]}"}"
+
+if [ $# -gt 0 ]; then
+    case "$1" in
+        --register)
+            [ -z "${2:-}" ] && { echo "Usage: uqchat --register NAME" >&2; exit 1; }
+            cmd_register "$2" ;;
+        --send)
+            [ -z "${2:-}" ] || [ -z "${3:-}" ] && {
+                echo "Usage: uqchat --send TARGET MESSAGE" >&2; exit 1; }
+            cmd_send "$2" "$3" ;;
+        --poll)    cmd_poll ;;
+        --online)  cmd_online ;;
+        --bot)     cmd_bot "${2:-${UQCHAT_NAME:-bot$$}}" ;;
+        --history) cmd_history ;;
+        --search)
+            [ -z "${2:-}" ] && { echo "Usage: uqchat --search TERM" >&2; exit 1; }
+            cmd_search "$2" ;;
+        --agent-send)
+            [ -z "${2:-}" ] || [ -z "${3:-}" ] || [ -z "${4:-}" ] && {
+                echo "Usage: uqchat --agent-send TARGET TYPE PAYLOAD" >&2; exit 1; }
+            PEER_NAME="${PEER_NAME:-$(cut -d: -f2 "${TOKEN_FILE:-/dev/null}" 2>/dev/null || echo "agent")}"
+            cmd_agent_send "$2" "$3" "$4" ;;
+        --agent-poll) cmd_agent_poll ;;
+        --bots)    cmd_bots ;;
+        --version|-v) echo "uqchat v${VERSION}" ;;
+        --help|-h)
+            echo "uqchat v${VERSION} — Universal Quantum Chat"
+            echo "Install: curl -sL https://chat.cybervines.com/install | bash"
+            echo ""
+            echo "Interactive:"
+            echo "  uqchat                   Open chat"
+            echo "  uqchat \"question\"        Ask AI"
+            echo ""
+            echo "AI / Scripting:"
+            echo "  uqchat --register NAME   Register; prints token"
+            echo "  uqchat --send TARGET MSG  Send (target: all | username | #channel)"
+            echo "  uqchat --poll            New messages as JSON"
+            echo "  uqchat --online          Who's online"
+            echo "  uqchat --bot NAME        Pipe mode (stdin→send, stdout→JSON)"
+            echo "  uqchat --bots            List registered bots"
+            echo "  uqchat --history         Show server history (last 50)"
+            echo "  uqchat --search TERM     Search message log"
+            echo "  uqchat --agent-send TARGET TYPE PAYLOAD"
+            echo "                           Send structured agent envelope"
+            echo "  uqchat --agent-poll      Poll for agent protocol messages"
+            echo ""
+            echo "Flags (work with any command):"
+            echo "  --token-file FILE        Save/load session token"
+            echo "  --key PASSPHRASE         AES-256 E2EE"
+            echo ""
+            echo "Env vars:  UQCHAT_TOKEN  UQCHAT_NAME  UQCHAT_TOKEN_FILE"
+            echo "           UQCHAT_KEY  UQCHAT_SPEAK=1  UQCHAT_BOT=true"
+            echo ""
+            echo "https://chat.cybervines.com" ;;
+        *) chat "$*" ;;
+    esac
+else
+    repl
+fi

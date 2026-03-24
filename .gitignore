@@ -1,0 +1,27 @@
+# Runtime data (never commit these)
+data/
+*.log
+
+# Rate limit files
+data/rate_limits/
+
+# Peer tokens and sessions
+data/peers/
+data/lobby/
+data/dm/
+data/keyx/
+data/receipts/
+
+# Environment / secrets
+.env
+*.secret
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*~
